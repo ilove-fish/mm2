@@ -477,7 +477,7 @@ task.spawn(function()
 	while alive do
 		pcall(refreshRoles)
 		local m = getMurderer()
-		status.Text = "Murderer: " .. (m and m.DisplayName or "-") .. "\nGun jatuh: " .. (dropAlive() and "ada" or "tidak ada")
+		status.Text = "Murderer: " .. (m and m.DisplayName or "-") .. "\nDropped gun: " .. (dropAlive() and "naw" or "ye")
 		task.wait(1.5)
 	end
 end)
