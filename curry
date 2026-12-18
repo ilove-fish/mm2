@@ -134,7 +134,7 @@ local function onScreen(pos)
 end
 
 
--- ESP CHAMS 
+-- ESP CHAMS
 
 local highlights = {}
 
@@ -231,6 +231,65 @@ local function updateGun()
 end
 
 
+-- HOOK (belajar format tembakan Gun + knife silent aim)
+
+local shootTemplate -- argumen tembakan manual terakhir (dipelajari otomatis)
+local knifeTarget   -- part target yang sedang dalam plain sight (di-cache tiap frame)
+
+local function underTool(inst, toolName)
+	local p = inst.Parent
+	while p do
+		if p.Name == toolName and p.ClassName == "Tool" then return true end
+		p = p.Parent
+	end
+	return false
+end
+
+local hookInstalled = false
+local function installHook()
+	if hookInstalled then return true end
+	if not (hookmetamethod and getnamecallmethod) then return false end
+	local isCaller = checkcaller or function() return false end
+	local old
+	old = hookmetamethod(game, "__namecall", function(self, ...)
+		local method = getnamecallmethod()
+		if method == "FireServer" or method == "InvokeServer" then
+			local cls = self.ClassName
+			if (cls == "RemoteEvent" or cls == "RemoteFunction") and not isCaller() then
+				local name = string.lower(self.Name)
+
+				-- tembakan manual: simpan formatnya
+				if name == "shoot" and underTool(self, "Gun") then
+					shootTemplate = table.pack(...)
+				end
+
+				-- knife silent aim
+				if knifeTarget and cfg.SilentAim and string.find(name, "throw") and underTool(self, "Knife") then
+					local args = table.pack(...)
+					local vel = knifeTarget.AssemblyLinearVelocity
+					local aim = knifeTarget.Position + Vector3.new(vel.X, 0, vel.Z) * 0.12
+					local types = {}
+					for i = 1, args.n do
+						local a = args[i]
+						types[#types + 1] = typeof(a)
+						if typeof(a) == "Vector3" then
+							args[i] = aim
+						elseif typeof(a) == "CFrame" then
+							args[i] = CFrame.lookAt(a.Position, aim)
+						end
+					end
+					log("silent aim ->", self.Name, table.concat(types, ", "))
+					return old(self, table.unpack(args, 1, args.n))
+				end
+			end
+		end
+		return old(self, ...)
+	end)
+	hookInstalled = true
+	return true
+end
+
+
 -- SHOOT
 
 local function getTool(name)
@@ -238,22 +297,52 @@ local function getTool(name)
 	return (char and char:FindFirstChild(name)) or lp.Backpack:FindFirstChild(name)
 end
 
+-- salin format tembakan manual, ganti target dengan murderer
+local function buildShot(part, mChar)
+	local args = table.pack(table.unpack(shootTemplate, 1, shootTemplate.n))
+	local vel = part.AssemblyLinearVelocity
+	local aim = part.Position + Vector3.new(vel.X, 0, vel.Z) * 0.1
+	for i = 1, args.n do
+		local a = args[i]
+		local t = typeof(a)
+		if t == "Vector3" then
+			args[i] = aim
+		elseif t == "CFrame" then
+			args[i] = CFrame.lookAt(a.Position, aim)
+		elseif t == "Instance" then
+			if a:IsA("BasePart") and not (lp.Character and a:IsDescendantOf(lp.Character)) then
+				args[i] = part
+			elseif a:IsA("Model") and a ~= lp.Character and a:FindFirstChildOfClass("Humanoid") then
+				args[i] = mChar
+			end
+		end
+	end
+	return args
+end
+
 local function sheriffShoot()
 	local char = lp.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local head = char and char:FindFirstChild("Head")
-	if not (hum and head and hum.Health > 0) then return notify("Sheriff Shoot", "Karakter tidak siap") end
+	if not (hum and head and hum.Health > 0) then return notify("Shoot", "charcter not ready") end
 
 	local gun = getTool("Gun")
-	if not gun then return notify("Sheriff Shoot", "Kamu tidak punya Gun") end
+	if not gun then return notify("Shoot", "Invalid item invoked") end
 
 	local murderer = getMurderer()
 	local mChar = murderer and murderer.Character
 	local part = bodyPart(mChar)
-	if not part then return notify("Sheriff Shoot", "Murderer tidak ditemukan") end
+	if not part then return notify("Shoot", "?Murderer") end
 
 	if not (onScreen(part.Position) and isVisible(head.Position, part, mChar)) then
-		return notify("Sheriff Shoot", "Murderer tidak terlihat langsung")
+		return notify("Sheriff Shoot", "murderer out sight")
+	end
+
+	if not hookInstalled then
+		return notify("Shoot", "Executor dont support hook, cant learn/log gun remote")
+	end
+	if not shootTemplate then
+		return notify("Shoot", "shoot 1x first so it log")
 	end
 
 	if gun.Parent ~= char then
@@ -261,16 +350,20 @@ local function sheriffShoot()
 		task.wait(0.2)
 	end
 
-	local beam = gun:FindFirstChild("CreateBeam", true)
-	local rf = beam and (beam:FindFirstChildOfClass("RemoteFunction") or (beam:IsA("RemoteFunction") and beam))
-	if not rf then
-		log("Remote tembak tidak ditemukan di", gun.Name)
+	local remote = gun:FindFirstChild("Shoot")
+	if not remote then
+		log("Invalid remote invoked", gun.Name)
 		return notify("Shoot", "Remote Not Found")
 	end
 
-	local vel = part.AssemblyLinearVelocity
-	local pos = part.Position + Vector3.new(vel.X, 0, vel.Z) * 0.1
-	local ok, err = pcall(function() rf:InvokeServer(1, pos, "AH2") end)
+	local args = buildShot(part, mChar)
+	local ok, err = pcall(function()
+		if remote:IsA("RemoteFunction") then
+			remote:InvokeServer(table.unpack(args, 1, args.n))
+		else
+			remote:FireServer(table.unpack(args, 1, args.n))
+		end
+	end)
 	if not ok then
 		log("tembak gagal:", err)
 		notify("Shoot", "Error: " .. tostring(err))
@@ -278,9 +371,7 @@ local function sheriffShoot()
 end
 
 
--- KNIFE SILENT AIM
-
-local knifeTarget -- part target yang sedang dalam plain sight (di-cache tiap frame)
+-- KNIFE SILENT AIM (target)
 
 local function updateKnifeTarget()
 	knifeTarget = nil
@@ -307,53 +398,13 @@ local function updateKnifeTarget()
 	end
 end
 
-local function underKnife(inst)
-	local p = inst.Parent
-	while p do
-		if p.Name == "Knife" and p.ClassName == "Tool" then return true end
-		p = p.Parent
-	end
-	return false
-end
-
-local hookInstalled = false
-local function installHook()
-	if hookInstalled then return true end
-	if not (hookmetamethod and getnamecallmethod) then return false end
-	local isCaller = checkcaller or function() return false end
-	local old
-	old = hookmetamethod(game, "__namecall", function(self, ...)
-		local method = getnamecallmethod()
-		if knifeTarget and cfg.SilentAim and (method == "FireServer" or method == "InvokeServer")
-			and not isCaller() and (self.ClassName == "RemoteEvent" or self.ClassName == "RemoteFunction")
-			and string.find(string.lower(self.Name), "throw") and underKnife(self) then
-			local args = table.pack(...)
-			local vel = knifeTarget.AssemblyLinearVelocity
-			local aim = knifeTarget.Position + Vector3.new(vel.X, 0, vel.Z) * 0.12
-			local types = {}
-			for i = 1, args.n do
-				local a = args[i]
-				types[#types + 1] = typeof(a)
-				if typeof(a) == "Vector3" then
-					args[i] = aim
-				elseif typeof(a) == "CFrame" then
-					args[i] = CFrame.lookAt(a.Position, aim)
-				end
-			end
-			log("silent aim ->", self.Name, table.concat(types, ", "))
-			return old(self, table.unpack(args, 1, args.n))
-		end
-		return old(self, ...)
-	end)
-	hookInstalled = true
-	return true
-end
+pcall(installHook) -- manual learning
 
 
 -- GUI
 
 local gui = Instance.new("ScreenGui")
-gui.Name = "MM2HelperUI"
+gui.Name = "MM2"
 gui.ResetOnSpawn = false
 gui.DisplayOrder = 50
 local okp = pcall(function() gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
@@ -380,7 +431,7 @@ make("TextLabel", {
 	Size = UDim2.new(1, -36, 0, 28),
 	Position = UDim2.fromOffset(10, 0),
 	BackgroundTransparency = 1,
-	Text = "MM2 Helper",
+	Text = "MM2",
 	Font = Enum.Font.GothamBold,
 	TextSize = 14,
 	TextColor3 = Color3.new(1, 1, 1),
@@ -477,7 +528,9 @@ task.spawn(function()
 	while alive do
 		pcall(refreshRoles)
 		local m = getMurderer()
-		status.Text = "Murderer: " .. (m and m.DisplayName or "-") .. "\nDropped gun: " .. (dropAlive() and "naw" or "ye")
+		status.Text = "Murderer: " .. (m and m.DisplayName or "-")
+			.. "\nDropped gun: " .. (dropAlive() and "ye" or "naw")
+			.. "\nShoot: " .. (shootTemplate and "Ready" or "No log")
 		task.wait(1.5)
 	end
 end)
@@ -502,6 +555,7 @@ ENV.__MM2HelperStop = function()
 	if gunHL then gunHL:Destroy() end
 	if gunTag then gunTag:Destroy() end
 	cfg.SilentAim = false
+	shootTemplate = nil
 	gui:Destroy()
 end
 
